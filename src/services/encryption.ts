@@ -1,6 +1,41 @@
 import stringify from 'json-stable-stringify';
-import { createMessage, decrypt, encrypt, readPrivateKey, readKey, readMessage } from 'openpgp';
-import { getWorkspaceKeys } from './key-store.js';
+import { createMessage, decrypt, encrypt, enums, readPrivateKey, readKey, readMessage } from 'openpgp';
+import type { PartialConfig } from 'openpgp';
+import { globalKeyStore } from './key-store.js';
+import type { WorkspaceKeyProvider } from './key-store.js';
+import { DecryptionError } from '../errors/index.js';
+
+/**
+ * Hardened OpenPGP configuration passed explicitly to every key/message
+ * parse, encrypt and decrypt call (instead of relying on library defaults).
+ *
+ * NOTE: `aeadProtect` is intentionally NOT enabled with openpgp v5 (interoperability
+ * with server-generated messages is unverified). Revisit when migrating to openpgp v6.
+ */
+export const HARDENED_OPENPGP_CONFIG: PartialConfig = Object.freeze({
+  preferredSymmetricAlgorithm: enums.symmetric.aes256,
+  preferredHashAlgorithm: enums.hash.sha512,
+  minRSABits: 3072,
+  allowUnauthenticatedMessages: false,
+  allowUnauthenticatedStream: false,
+  allowInsecureDecryptionWithSigningKeys: false,
+  rejectHashAlgorithms: new Set([enums.hash.md5, enums.hash.ripemd, enums.hash.sha1]),
+  rejectMessageHashAlgorithms: new Set([enums.hash.md5, enums.hash.ripemd, enums.hash.sha1]),
+}) as PartialConfig;
+
+let activeConfig: PartialConfig = HARDENED_OPENPGP_CONFIG;
+
+/**
+ * Override selected OpenPGP options (escape hatch, e.g. `{ minRSABits: 2048 }` if legacy
+ * 2048-bit workspace keys are still in use). Applies process-wide.
+ */
+export function setOpenPgpConfigOverrides(overrides: PartialConfig = {}): void {
+  activeConfig = { ...HARDENED_OPENPGP_CONFIG, ...overrides };
+}
+
+export function getOpenPgpConfig(): PartialConfig {
+  return activeConfig;
+}
 
 type CryptoLike = Pick<Crypto, 'getRandomValues' | 'subtle'>;
 type ReaderResult<T> = { done: boolean; value?: T };
@@ -100,6 +135,9 @@ function uint8ArrayToHexString(byteArray: Uint8Array): string {
 }
 
 function hexStringToUint8Array(hexString: string): Uint8Array {
+  if (typeof hexString !== 'string' || hexString.length % 2 !== 0 || !/^[0-9a-f]*$/i.test(hexString)) {
+    throw new DecryptionError('Invalid padded content: not a hex string');
+  }
   return new Uint8Array(
     (hexString.match(/.{1,2}/g) ?? []).map(byte => parseInt(byte, 16)),
   );
@@ -125,10 +163,21 @@ export function padData(data: unknown, blockSize = 64): string {
 
 export function unpadData<T = string>(hexString: string): T {
   const paddedArray = hexStringToUint8Array(hexString);
+  if (paddedArray.length === 0) {
+    throw new DecryptionError('Invalid padded content: empty');
+  }
+  // Last byte = padding length + 1 (always >= 1, never more than the whole buffer)
   const padSize = paddedArray[paddedArray.length - 1];
-  const dataArray = paddedArray.slice(0, -padSize);
-  const decoder = new TextDecoder();
-  return JSON.parse(decoder.decode(dataArray)) as T;
+  if (!Number.isInteger(padSize) || padSize < 1 || padSize > paddedArray.length) {
+    throw new DecryptionError('Invalid padded content: padding size out of bounds');
+  }
+  const dataArray = paddedArray.slice(0, paddedArray.length - padSize);
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  try {
+    return JSON.parse(decoder.decode(dataArray)) as T;
+  } catch (error) {
+    throw new DecryptionError('Invalid padded content: payload is not valid JSON', error);
+  }
 }
 
 export async function hashData(data: unknown): Promise<string> {
@@ -141,44 +190,55 @@ export async function decryptForMyWorkspace<T = string>(
   workspaceUuid: string,
   data: string,
   format?: 'text',
+  keys?: WorkspaceKeyProvider,
 ): Promise<T>;
 export async function decryptForMyWorkspace(
   workspaceUuid: string,
   data: string,
   format: 'binary',
+  keys?: WorkspaceKeyProvider,
 ): Promise<Uint8Array>;
 export async function decryptForMyWorkspace<T = string>(
   workspaceUuid: string,
   data: string,
   format: 'text' | 'binary' = 'text',
+  keys: WorkspaceKeyProvider = globalKeyStore,
 ): Promise<T | Uint8Array> {
   if (!data) {
-    throw new Error('Cannot decrypt: message must be non-empty');
+    throw new DecryptionError('Cannot decrypt: message must be non-empty');
   }
 
-  const { private: privateKeyArmored } = getWorkspaceKeys(workspaceUuid);
+  const { private: privateKeyArmored } = keys.getWorkspaceKeys(workspaceUuid);
   if (!privateKeyArmored) {
-    throw new Error('Cannot decrypt: no private key available');
+    throw new DecryptionError('Cannot decrypt: no private key available');
   }
 
-  // Parse the private key from armored format
-  const privateKey = await readPrivateKey({ armoredKey: privateKeyArmored });
-  const message = await readMessage({ armoredMessage: data });
-  if (format === 'text') {
+  const config = getOpenPgpConfig();
+  try {
+    // Parse the private key from armored format
+    const privateKey = await readPrivateKey({ armoredKey: privateKeyArmored, config });
+    const message = await readMessage({ armoredMessage: data, config });
+    if (format === 'text') {
+      const { data: decrypted } = await decrypt({
+        message,
+        decryptionKeys: [privateKey],
+        format: 'utf8',
+        config,
+      });
+      return JSON.parse(await readText(decrypted)) as T;
+    }
+
     const { data: decrypted } = await decrypt({
       message,
       decryptionKeys: [privateKey],
-      format: 'utf8',
+      format: 'binary',
+      config,
     });
-    return JSON.parse(await readText(decrypted)) as T;
+    return await readBinary(decrypted);
+  } catch (error) {
+    if (error instanceof DecryptionError) throw error;
+    throw new DecryptionError('Cannot decrypt: decryption or integrity check failed', error);
   }
-
-  const { data: decrypted } = await decrypt({
-    message,
-    decryptionKeys: [privateKey],
-    format: 'binary',
-  });
-  return readBinary(decrypted);
 }
 
 export async function encryptForKeys(
@@ -204,8 +264,9 @@ export async function encryptForKeys(
     throw new Error('Cannot encrypt: undefined data');
   }
 
+  const config = getOpenPgpConfig();
   const encryptionKeys = await Promise.all(
-    publicKeys.map(key => readKey({ armoredKey: key })),
+    publicKeys.map(key => readKey({ armoredKey: key, config })),
   );
 
   if (format === 'text') {
@@ -217,6 +278,7 @@ export async function encryptForKeys(
       message,
       format: 'armored',
       encryptionKeys,
+      config,
     }));
   }
 
@@ -229,6 +291,7 @@ export async function encryptForKeys(
     message,
     format: 'armored',
     encryptionKeys,
+    config,
   }));
   return new TextEncoder().encode(armored);
 }

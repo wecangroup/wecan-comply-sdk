@@ -1,6 +1,6 @@
 {
   "name": "wecan-comply-sdk-js",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "TypeScript SDK for the Wecan Comply API with encryption support, workspace and vault management and external form requests",
   "license": "MIT",
   "author": "Wecan Group",
@@ -51,7 +51,7 @@
     "example:external-form-request": "tsx examples/external-form-request.ts"
   },
   "dependencies": {
-    "axios": "^1.7.7",
+    "axios": "^1.22.0",
     "axios-retry": "^4.5.0",
     "json-stable-stringify": "^1.0.1",
     "openpgp": "^5.11.0"

@@ -10,7 +10,8 @@ import type {
     CreateVaultOptions
 } from '../../types/index.js';
 import type { FeatureContext } from './BaseFeature.js';
-import { getPublicKey } from '../../services/key-store.js';
+import type { WorkspaceKeyProvider } from '../../services/key-store.js';
+import { DecryptionError } from '../../errors/index.js';
 import { prepareInlineContent, prepareFileContent, uploadVaultFile } from './vault-content.js';
 import { getAnswerContents, processMissingShareableAnswerContent, validate, shareContent } from './vault-sharing.js';
 import { createVaultWithForms, createVaultWithPushTemplates } from './vault-creation.js';
@@ -19,9 +20,11 @@ import { decryptForMyWorkspace, toArrayBuffer, unpadData } from '../../services/
 /**
  * Map raw API answer contents to decrypted VaultAnswer[] (shared by getVaultAnswers and getPushFormAnswerContents)
  */
-async function decryptAnswerContents(
+export async function decryptAnswerContents(
     workspaceUuid: WorkspaceUuid,
-    rawResults: any[]
+    rawResults: any[],
+    keys: WorkspaceKeyProvider,
+    allowDecryptionFailures = false
 ): Promise<VaultAnswer[]> {
     return Promise.all(
         rawResults.map(async (answer: any): Promise<VaultAnswer> => {
@@ -34,10 +37,14 @@ async function decryptAnswerContents(
 
                             if (entry.content_format === 'inline' && entry.content) {
                                 try {
-                                    const decrypted = await decryptForMyWorkspace(workspaceUuid, entry.content, 'text');
+                                    const decrypted = await decryptForMyWorkspace(workspaceUuid, entry.content, 'text', keys);
                                     contentDecrypted = entry.content_is_padded ? unpadData(decrypted) : decrypted;
                                 } catch (error) {
-                                    console.error(`Failed to decrypt entry ${entry.uuid}:`, error);
+                                    if (!allowDecryptionFailures) {
+                                        throw error instanceof DecryptionError
+                                            ? error
+                                            : new DecryptionError('Failed to decrypt vault entry', error);
+                                    }
                                     contentDecrypted = undefined;
                                 }
                             }
@@ -95,7 +102,7 @@ export class VaultFeature {
         const response = await workspaceClient.get<{ results: any[] }>(
             `/api/forms/answers/contents/?answer_pool_uuid=${vaultId}&is_latest=true`
         );
-        return decryptAnswerContents(workspaceUuid, response.results);
+        return decryptAnswerContents(workspaceUuid, response.results, this.context.keyStore, this.context.allowDecryptionFailures);
     }
 
     /**
@@ -110,7 +117,7 @@ export class VaultFeature {
     ): Promise<{ results: VaultAnswer[]; count: number }> {
         const workspaceClient = this.context.getWorkspaceClient(workspaceUuid);
         const response = await getAnswerContents(workspaceClient, { in_push_form_uuid: pushFormUuid });
-        const results = await decryptAnswerContents(workspaceUuid, response.results);
+        const results = await decryptAnswerContents(workspaceUuid, response.results, this.context.keyStore, this.context.allowDecryptionFailures);
         return { results, count: response.count };
     }
 
@@ -132,7 +139,7 @@ export class VaultFeature {
             const workspaceClient = this.context.getWorkspaceClient(workspaceUuid);
 
             // Get workspace public key for encryption
-            const workspacePublicKey = getPublicKey(workspaceUuid);
+            const workspacePublicKey = this.context.keyStore.getWorkspaceKeys(workspaceUuid).public;
             if (!workspacePublicKey) {
                 throw new Error(`Workspace public key not found for workspace ${workspaceUuid}`);
             }
@@ -148,7 +155,7 @@ export class VaultFeature {
                                 if (entry.content_format === 'inline' && entry.new_content) {
                                     return await prepareInlineContent(entry, workspacePublicKey);
                                 } else if (entry.content_format === 'file' && entry.new_content) {
-                                    return await prepareFileContent(entry, workspaceUuid, workspaceClient);
+                                    return await prepareFileContent(entry, workspacePublicKey, workspaceClient);
                                 }
 
                                 // For non-inline entries or entries without decrypted content, return as-is
@@ -187,13 +194,8 @@ export class VaultFeature {
     async downloadVaultFile(workspaceUuid: WorkspaceUuid, fileUuid: string, fileMimetype: string): Promise<Blob> {
         const workspaceClient = this.context.getWorkspaceClient(workspaceUuid);
         const encryptedFileContent = await workspaceClient.get<string>(`/api/forms/answers/contents/files/${fileUuid}`);
-        try {
-            const data = await decryptForMyWorkspace(workspaceUuid, encryptedFileContent, 'binary');
-            return new Blob([toArrayBuffer(data)], { type: fileMimetype });
-        } catch (error) {
-            console.error(`Failed to decrypt file ${fileUuid}:`, error);
-            throw error;
-        }
+        const data = await decryptForMyWorkspace(workspaceUuid, encryptedFileContent, 'binary', this.context.keyStore);
+        return new Blob([toArrayBuffer(data)], { type: fileMimetype });
     }
 
     async getPushCategories(workspaceUuid: WorkspaceUuid, templateType?: string): Promise<PushCategory[]> {
@@ -259,16 +261,14 @@ export class VaultFeature {
             relationPushForm.relation?.uuid === relationUuid
         );
 
-        console.log('pushForm:', pushForm);
-        console.log('relationPushForm:', relationPushForm);
-
         if (relationPushForm.has_missing_shareable_answer_content) {
             await processMissingShareableAnswerContent(
                 pushForm.uuid,
                 workspaceUuid,
                 workspaceClient,
                 (uuid, fileUuid, mimetype) => this.downloadVaultFile(uuid, fileUuid, mimetype),
-                uploadVaultFile
+                uploadVaultFile,
+                this.context.keyStore
             );
         }
 

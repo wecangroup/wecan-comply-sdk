@@ -24,13 +24,15 @@ import type {
     ExternalFormRequestMetadata,
     ExternalFormRequestListOptions,
     PaginatedExternalFormRequestList } from '../types/index.js';
-import { setWorkspaceKeys } from '../services/key-store.js';
+import { KeyStore, globalKeyStore } from '../services/key-store.js';
+import { setOpenPgpConfigOverrides } from '../services/encryption.js';
+import type { PartialConfig } from 'openpgp';
 import { WorkspaceFeature } from './features/workspace.js';
 import { VaultFeature } from './features/vault.js';
 import { ExternalFormRequestFeature } from './features/external-form-request.js';
 import type { FeatureContext, WorkspaceClient } from './features/BaseFeature.js';
 import type { ComplyEnvironment } from './workspace-environment.js';
-import { resolveWorkspaceUrlTemplate } from './workspace-environment.js';
+import { resolveWorkspaceUrlTemplate, buildWorkspaceBaseUrl, normalizeWorkspaceUuid } from './workspace-environment.js';
 
 export type { ComplyEnvironment } from './workspace-environment.js';
 
@@ -59,8 +61,23 @@ type WecanComplyOptionsBase = {
     defaultHeaders?: HeadersInitLike;
     /** Callback function called when a 401 Unauthorized error occurs */
     onUnauthorized?: (error: Error) => void | Promise<void>;
-    /** Enable debug logging for workspace client requests (default: false) */
+    /**
+     * Enable debug logging for workspace client requests (default: false).
+     * Only the HTTP method, path (without query string) and response status are logged;
+     * request/response bodies are never logged.
+     */
     debug?: boolean;
+    /**
+     * Legacy behaviour: return empty content for inline vault entries that fail to decrypt
+     * instead of throwing a `DecryptionError` (default: false = strict).
+     * @deprecated Only use temporarily while migrating.
+     */
+    allowDecryptionFailures?: boolean;
+    /**
+     * Process-wide overrides of the hardened OpenPGP configuration
+     * (e.g. `{ minRSABits: 2048 }` for legacy workspace keys). Use with care.
+     */
+    openpgpConfigOverrides?: PartialConfig;
 };
 
 /**
@@ -119,6 +136,9 @@ export class WecanComply {
     private readonly workspaceUrlTemplate: string;
     private readonly onUnauthorized?: (error: Error) => void | Promise<void>;
     private readonly debug: boolean;
+
+    /** Workspace keys loaded by this instance (isolated from other SDK instances). */
+    public readonly keyStore: KeyStore;
     
     // Feature modules
     public readonly workspace: WorkspaceFeature;
@@ -131,6 +151,11 @@ export class WecanComply {
         this.retries = options.retries ?? 2;
         this.workspaceUrlTemplate = resolveWorkspaceUrlTemplate(options);
         this.debug = options.debug ?? false;
+        // Per-instance key store; the deprecated global store is only a read fallback.
+        this.keyStore = new KeyStore(globalKeyStore);
+        if (options.openpgpConfigOverrides) {
+            setOpenPgpConfigOverrides(options.openpgpConfigOverrides);
+        }
         
         if (options.http) {
             this.http = options.http;
@@ -153,6 +178,8 @@ export class WecanComply {
         // Initialize feature modules
         const featureContext: FeatureContext = {
             getWorkspaceClient: (workspaceUuid: WorkspaceUuid) => this.getWorkspaceClient(workspaceUuid),
+            keyStore: this.keyStore,
+            allowDecryptionFailures: options.allowDecryptionFailures ?? false,
         };
         
         this.workspace = new WorkspaceFeature(featureContext);
@@ -243,23 +270,20 @@ export class WecanComply {
      */
     private async loadWorkspaceKeys(workspaceKeys: WorkspaceKeyConfig[]): Promise<void> {
         for (const { workspaceUuid, privateKey } of workspaceKeys) {
-            try {
-                // Fetch workspace public key from API
-                const workspaceDetails = await this.getWorkspaceDetails(workspaceUuid);
-                
-                if (!workspaceDetails?.public_key) {
-                    throw new Error(`Failed to get workspace public key for workspace ${workspaceUuid}`);
-                }
+            const normalizedUuid = normalizeWorkspaceUuid(workspaceUuid);
+            // Fetch workspace public key from API
+            const workspaceDetails = await this.getWorkspaceDetails(normalizedUuid);
 
-                // Store both public and private keys (private key is normalized in key-store)
-                setWorkspaceKeys(workspaceUuid, {
-                    public: workspaceDetails.public_key,
-                    private: privateKey,
-                });
-            } catch (error) {
-                console.error(`Failed to load keys for workspace ${workspaceUuid}:`, error);
-                throw error;
+            if (!workspaceDetails?.public_key) {
+                throw new Error(`Failed to get workspace public key for workspace ${normalizedUuid}`);
             }
+
+            // Store both public and private keys in this instance's store
+            // (private key is normalized in key-store)
+            this.keyStore.setWorkspaceKeys(normalizedUuid, {
+                public: workspaceDetails.public_key,
+                private: privateKey,
+            });
         }
     }
 
@@ -267,53 +291,36 @@ export class WecanComply {
      * Get a workspace-specific HTTP client for making API calls to workspace endpoints
      * @param workspaceUuid - The UUID of the workspace
      * @returns A workspace client (with optional debug logging if enabled)
+     * @throws InvalidWorkspaceUuidError if the UUID is not 32 hex chars (dashes optional)
+     * @throws InvalidWorkspaceUrlError if the resulting URL does not target the configured domain
      */
     getWorkspaceClient(workspaceUuid: WorkspaceUuid): WorkspaceClient {
-        const normalizedUuid = workspaceUuid.includes('-') ? workspaceUuid.replace(/-/g, '') : workspaceUuid;
-        const workspaceBaseUrl = this.workspaceUrlTemplate.replace('{workspaceUuid}', normalizedUuid);
-        
-        const logRequest = (method: string, path: string, body?: unknown) => {
+        // Central validation point: every public method taking a workspace UUID goes through here.
+        const workspaceBaseUrl = buildWorkspaceBaseUrl(this.workspaceUrlTemplate, workspaceUuid);
+
+        const call = async <T>(method: HttpMethod, path: string, body?: unknown, headers?: HeadersInitLike): Promise<T> => {
             if (!this.debug) {
-                return;
+                return this.send<T>(method, path, workspaceBaseUrl, body, headers);
             }
-            const fullUrl = joinUrl(workspaceBaseUrl, path);
-            const logData: any = {
-                method,
-                url: fullUrl,
-                workspaceUuid: normalizedUuid,
-            };
-            if (body !== undefined) {
-                // For FormData, just indicate it's a form
-                if (body instanceof FormData) {
-                    logData.body = '[FormData]';
-                } else {
-                    logData.body = body;
-                }
+            // Debug log: method, path (query string stripped) and status only — never bodies.
+            const safePath = String(path).split('?')[0];
+            try {
+                const result = await this.send<T>(method, path, workspaceBaseUrl, body, headers);
+                console.log(`[WorkspaceClient] ${method} ${safePath} -> 2xx`);
+                return result;
+            } catch (err: any) {
+                const status = err?.status ?? err?.response?.status ?? 'error';
+                console.log(`[WorkspaceClient] ${method} ${safePath} -> ${status}`);
+                throw err;
             }
-            console.log('[WorkspaceClient]', JSON.stringify(logData, null, 2));
         };
-        
+
         return {
-            get: <T = unknown>(path: string, headers?: HeadersInitLike) => {
-                logRequest('GET', path);
-                return this.send<T>('GET', path, workspaceBaseUrl, undefined, headers);
-            },
-            post: <T = unknown>(path: string, body?: unknown, headers?: HeadersInitLike) => {
-                logRequest('POST', path, body);
-                return this.send<T>('POST', path, workspaceBaseUrl, body, headers);
-            },
-            put: <T = unknown>(path: string, body?: unknown, headers?: HeadersInitLike) => {
-                logRequest('PUT', path, body);
-                return this.send<T>('PUT', path, workspaceBaseUrl, body, headers);
-            },
-            patch: <T = unknown>(path: string, body?: unknown, headers?: HeadersInitLike) => {
-                logRequest('PATCH', path, body);
-                return this.send<T>('PATCH', path, workspaceBaseUrl, body, headers);
-            },
-            delete: <T = unknown>(path: string, headers?: HeadersInitLike) => {
-                logRequest('DELETE', path);
-                return this.send<T>('DELETE', path, workspaceBaseUrl, undefined, headers);
-            },
+            get: <T = unknown>(path: string, headers?: HeadersInitLike) => call<T>('GET', path, undefined, headers),
+            post: <T = unknown>(path: string, body?: unknown, headers?: HeadersInitLike) => call<T>('POST', path, body, headers),
+            put: <T = unknown>(path: string, body?: unknown, headers?: HeadersInitLike) => call<T>('PUT', path, body, headers),
+            patch: <T = unknown>(path: string, body?: unknown, headers?: HeadersInitLike) => call<T>('PATCH', path, body, headers),
+            delete: <T = unknown>(path: string, headers?: HeadersInitLike) => call<T>('DELETE', path, undefined, headers),
         };
     }
 
