@@ -1,6 +1,7 @@
 import type { WorkspaceUuid } from '../../types/index.js';
 import type { WorkspaceClient } from './BaseFeature.js';
 import { decryptForMyWorkspace, encryptForKeys, toArrayBuffer } from '../../services/encryption.js';
+import type { WorkspaceKeyProvider } from '../../services/key-store.js';
 
 /**
  * Get answer contents from API with query parameters
@@ -36,7 +37,8 @@ export async function createShareablePayload(
     workspaceUuid: WorkspaceUuid,
     answerContent: any,
     downloadVaultFile: (workspaceUuid: WorkspaceUuid, fileUuid: string, fileMimetype: string) => Promise<Blob>,
-    uploadVaultFile: (workspaceClient: WorkspaceClient, formData: FormData) => Promise<{ uuid: string }>
+    uploadVaultFile: (workspaceClient: WorkspaceClient, formData: FormData) => Promise<{ uuid: string }>,
+    keys?: WorkspaceKeyProvider
 ): Promise<any> {
     const shareableRelations = await workspaceClient.get<{ results: any[] }>(`/api/relations/?available_for_sharing=true`);
 
@@ -107,13 +109,12 @@ export async function createShareablePayload(
                     file_mimetype: content.file_mimetype,
                 };
             } else {
-                console.log('content:', content);
                 decryptedContent = await decryptForMyWorkspace(
                     workspaceUuid,
                     content,
+                    'text',
+                    keys,
                 );
-
-                console.log('decryptedContent:', decryptedContent);
 
                 shareableContent = await encryptForKeys(
                     shareableRelationsPublicKeys,
@@ -165,7 +166,8 @@ export async function processMissingShareableAnswerContent(
     workspaceUuid: WorkspaceUuid,
     workspaceClient: WorkspaceClient,
     downloadVaultFile: (workspaceUuid: WorkspaceUuid, fileUuid: string, fileMimetype: string) => Promise<Blob>,
-    uploadVaultFile: (workspaceClient: WorkspaceClient, formData: FormData) => Promise<{ uuid: string }>
+    uploadVaultFile: (workspaceClient: WorkspaceClient, formData: FormData) => Promise<{ uuid: string }>,
+    keys?: WorkspaceKeyProvider
 ): Promise<void> {
     const params = {
         in_push_form_uuid: pushFormUuid,
@@ -192,7 +194,8 @@ export async function processMissingShareableAnswerContent(
                     workspaceUuid,
                     answerContent,
                     downloadVaultFile,
-                    uploadVaultFile
+                    uploadVaultFile,
+                    keys
                 );
 
                 await updateShareableAnswerContent(

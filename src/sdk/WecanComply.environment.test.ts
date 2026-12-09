@@ -51,11 +51,11 @@ describe('WecanComply environment option', () => {
                 environment,
                 http,
             });
-            await sdk.getWorkspaceClient('deadbeef').get('/');
+            await sdk.getWorkspaceClient('deadbeefdeadbeefdeadbeefdeadbeef').get('/');
 
             const expectedBase = WORKSPACE_URL_TEMPLATES[environment].replace(
                 '{workspaceUuid}',
-                'deadbeef'
+                'deadbeefdeadbeefdeadbeefdeadbeef'
             );
             assert.equal(http.lastRequest?.url, `${expectedBase}/`);
         }
@@ -69,9 +69,9 @@ describe('WecanComply environment option', () => {
             workspaceUrlTemplate: customTemplate,
             http,
         });
-        await sdk.getWorkspaceClient('abc').get('/v1/');
+        await sdk.getWorkspaceClient('abcabcabcabcabcabcabcabcabcabcab').get('/v1/');
 
-        assert.equal(http.lastRequest?.url, 'https://abc.legacy.example/v1/');
+        assert.equal(http.lastRequest?.url, 'https://abcabcabcabcabcabcabcabcabcabcab.legacy.example/v1/');
     });
 
     it('rejects create() when both environment and workspaceUrlTemplate are set', async () => {

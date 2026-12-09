@@ -54,7 +54,7 @@ const client = await WecanComply.create({
 - When you provide `workspaceKeys`, the SDK automatically fetches the corresponding public keys from the API and stores both keys for encryption/decryption operations
 - Set `environment` to target the Wecan Comply deployment (`dev`, `int`, or `prod`). Do not set `environment` and `workspaceUrlTemplate` together — the SDK throws a clear error if both are provided
 - For custom or legacy setups, use `workspaceUrlTemplate` alone instead of `environment`. The template must include `{workspaceUuid}` as a placeholder, which will be replaced with the actual workspace UUID
-- Enable `debug: true` to see all workspace API calls logged to the console (useful for development)
+- Enable `debug: true` to log workspace API calls (method, path and status only — bodies are never logged)
 
 ### Workspace Operations
 
@@ -269,8 +269,12 @@ type WecanComplyOptions = {
   defaultHeaders?: HeadersInitLike;
   /** Callback function called when a 401 Unauthorized error occurs */
   onUnauthorized?: (error: Error) => void | Promise<void>;
-  /** Enable debug logging for workspace client requests (default: false) */
+  /** Enable debug logging (method, path, status only) for workspace requests (default: false) */
   debug?: boolean;
+  /** Legacy: return '' for inline entries that fail to decrypt instead of throwing (default: false) */
+  allowDecryptionFailures?: boolean;
+  /** Overrides of the hardened OpenPGP configuration (process-wide, use with care) */
+  openpgpConfigOverrides?: PartialConfig;
 } & (
   | {
       /** Wecan Comply deployment environment (recommended) */
@@ -291,6 +295,12 @@ type WecanComplyOptions = {
 - `dev` → `https://{workspaceUuid}.workspaces.dev.wecancomply.arcanite.ch`
 - `int` → `https://{workspaceUuid}.workspaces.int.wecancomply.arcanite.ch`
 - `prod` → `https://{workspaceUuid}.workspaces.wecancomply.arcanite.ch`
+- A custom `workspaceUrlTemplate` must use `https://` (`http://` is only accepted for `localhost`) and contain exactly one `{workspaceUuid}` placeholder
+- Workspace UUIDs must be 32 hexadecimal characters (dashes optional); any other value throws `InvalidWorkspaceUuidError` before a request is sent
+
+**Keys and cryptography (since 0.4.1)**:
+- Keys loaded through `workspaceKeys` are stored per SDK instance (`sdk.keyStore`). The module-level helpers (`setWorkspaceKeys`, ...) are deprecated; keys set through them are still used as a fallback
+- OpenPGP operations use a hardened configuration (`HARDENED_OPENPGP_CONFIG`: AES-256, SHA-512, RSA ≥ 3072 bits, SHA-1/MD5 rejected). If you still rely on 2048-bit RSA workspace keys, pass `openpgpConfigOverrides: { minRSABits: 2048 }` while rotating them
 
 **Authentication Notes**:
 - `accessToken` is required for all operations
@@ -312,6 +322,12 @@ const client = await WecanComply.create({
   }
 });
 ```
+
+### Typed errors
+
+- `InvalidWorkspaceUuidError` — the workspace UUID is not valid
+- `InvalidWorkspaceUrlError` — unsafe workspace URL template or URL outside the configured domain
+- `DecryptionError` — encrypted content could not be decrypted or failed integrity checks (thrown by `getVaultAnswers`, `getPushFormAnswerContents`, `downloadVaultFile`). Previously, inline entries that failed to decrypt were silently returned with empty content; set `allowDecryptionFailures: true` to temporarily restore that behaviour
 
 ## Retries
 

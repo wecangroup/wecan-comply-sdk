@@ -1,7 +1,6 @@
-import type { VaultAnswerContentEntry, WorkspaceUuid } from '../../types/index.js';
+import type { VaultAnswerContentEntry } from '../../types/index.js';
 import type { WorkspaceClient } from './BaseFeature.js';
 import { hashData, encryptForKeys, padData, toArrayBuffer } from '../../services/encryption.js';
-import { getPublicKey } from '../../services/key-store.js';
 
 /**
  * Prepare inline content for API submission by padding, hashing, and encrypting
@@ -38,7 +37,7 @@ export async function prepareInlineContent(
  */
 export async function prepareFileContent(
     entry: VaultAnswerContentEntry,
-    workspaceUuid: WorkspaceUuid,
+    workspacePublicKey: string,
     workspaceClient: WorkspaceClient
 ): Promise<{
     uuid: string;
@@ -52,9 +51,8 @@ export async function prepareFileContent(
 }> {
     const fileContent = entry.new_content as File;
     const binary = new Uint8Array(await fileContent.arrayBuffer());
-    const workspacePublicKey = getPublicKey(workspaceUuid);
     if (!workspacePublicKey) {
-        throw new Error(`Workspace public key not found for workspace ${workspaceUuid}`);
+        throw new Error('Workspace public key not found');
     }
     const encryptedContent = await encryptForKeys([workspacePublicKey], binary, 'binary');
     const encryptedFile = new Blob([toArrayBuffer(encryptedContent)]);
